@@ -1,0 +1,137 @@
+# One-node Gearrium Community stand: the distroless app image plus the two
+# services it needs. The app image is produced by Dockerfile.image (from a
+# loaded vendor release image) or Dockerfile.tree (from a compiled tree).
+#
+#   docker compose -f docker-compose.distroless.yml up -d
+#
+# Fill .env first (install-distroless.sh generates it). Migrations run in the
+# one-shot `migrate` service before the app starts — the distroless container
+# has no shell, so the vendor entrypoint.sh is not used.
+name: gearrium-community-distroless
+
+# json-file logs grow without a limit unless capped: a single-node stand then
+# fills its disk and the whole stack stops writing. Applied to every service.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  db:
+    # pgvector build of Postgres: the schema needs the `vector` extension.
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      POSTGRES_USER: codedocs
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: codedocs
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U codedocs -d codedocs"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  valkey:
+    image: valkey/valkey:8
+    restart: unless-stopped
+    logging: *default-logging
+    # Append-only file: Valkey holds job queues and collaboration state.
+    command: ["valkey-server", "--appendonly", "yes"]
+    volumes:
+      - valkey:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    image: ${GEARRIUM_IMAGE:-gearrium-community:distroless}
+    restart: "no"
+    logging: *default-logging
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://codedocs:${POSTGRES_PASSWORD}@db:5432/codedocs
+      VALKEY_URL: redis://valkey:6379
+      AUTH_SECRET: ${AUTH_SECRET:?set AUTH_SECRET in .env}
+      CONNECTOR_ENCRYPTION_KEY: ${CONNECTOR_ENCRYPTION_KEY:?set CONNECTOR_ENCRYPTION_KEY in .env}
+    entrypoint: ["/nodejs/bin/node", "/app/docker/migrate.mjs"]
+
+  app:
+    image: ${GEARRIUM_IMAGE:-gearrium-community:distroless}
+    restart: unless-stopped
+    logging: *default-logging
+    # Docker's default is 10s and then SIGKILL. Next with its 8 worker threads,
+    # in-flight uploads and queue writes needs longer than that: an import job
+    # killed at 10s leaves 'running' rows and half-written files behind.
+    stop_grace_period: 45s
+    init: true            # distroless has no tini: let Docker run PID 1 reaping
+    depends_on:
+      db: { condition: service_healthy }
+      valkey: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    ports:
+      # Keep 127.0.0.1 unless you front the app yourself; the vendor Caddy
+      # profile below binds 80/443 and locks this to loopback.
+      - "${APP_BIND:-127.0.0.1}:${APP_PORT:-3000}:3000"
+    environment:
+      DATABASE_URL: postgres://codedocs:${POSTGRES_PASSWORD}@db:5432/codedocs
+      VALKEY_URL: redis://valkey:6379
+      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://localhost:3000}
+      AUTH_SECRET: ${AUTH_SECRET:?set AUTH_SECRET in .env}
+      CONNECTOR_ENCRYPTION_KEY: ${CONNECTOR_ENCRYPTION_KEY:?set CONNECTOR_ENCRYPTION_KEY in .env}
+      ADMIN_INITIAL_PASSWORD: ${ADMIN_INITIAL_PASSWORD:-}
+      AI_PROVIDER: ${AI_PROVIDER:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+    volumes:
+      - uploads:/app/public/uploads
+      - traces:/app/traces
+    # Node and sharp use the temp dir; a tmpfs keeps the container stateless.
+    # (No `- /tmp` volume: compose rejects a volume and a tmpfs on one target.)
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/nodejs/bin/node", "/app/docker/healthcheck.mjs"]
+      interval: 15s
+      timeout: 6s
+      start_period: 90s
+      retries: 5
+
+  # Optional automatic HTTPS (mirrors the vendor bundle). Enable with
+  # COMPOSE_PROFILES=tls plus DOMAIN in .env; DNS must already point here.
+  caddy:
+    profiles: ["tls"]
+    image: caddy:2
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      - app
+    command: ["caddy", "reverse-proxy", "--from", "${DOMAIN:-localhost}", "--to", "app:3000"]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  db:
+  valkey:
+  uploads:
+  traces:
+  caddy_data:
+  caddy_config:

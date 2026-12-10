@@ -1,0 +1,12 @@
+# Real secrets: generated on install, never committed (only .env.example ships).
+.env
+.env.local
+
+# Vendor release bundles / build inputs
+*.tar
+*.tar.gz
+image.tar.gz
+
+# Runtime artefacts of local tooling (night queue cache lock)
+.queue-cache.lock
+*.lock

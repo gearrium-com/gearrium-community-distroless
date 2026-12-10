@@ -1,0 +1,98 @@
+# GitLab mirror of the GitHub workflow (.github/workflows/build-distroless.yml).
+#
+# Why this file exists: the same packaging path is validated locally before the
+# repository is pushed to GitHub, and a runnable image is produced in the local
+# registry while the vendor Community artefact is not published yet.
+#
+# The repository holds packaging only: nothing is compiled here. Both pipelines
+# call the same script (scripts/ci-build-local.sh) — one source of truth.
+#
+# Runner: a shell-executor runner tagged `distroless-build` on a host with
+# Docker, bash, python3, jq, curl and openssl. Docker talks to the host daemon.
+#
+# Artefact input, in order of preference:
+#   1. RELEASE_TAR (+ RELEASE_SHA) pipeline variables — a vendor bundle
+#   2. ARTIFACT_TREE pipeline variable              — a compiled release tree
+# Without either, the build stage fails with a clear message; the static stage
+# still runs, so packaging defects surface even without an artefact.
+#
+# Nothing here is host-specific: set ARTIFACT_TREE to wherever this runner
+# keeps the compiled tree, and use the CI-provided registry variables.
+
+stages: [static, build]
+
+variables:
+  DOCKER_BUILDKIT: "1"
+  # Set ARTIFACT_TREE in the project's CI/CD variables to the path of a
+  # compiled release tree on this runner. It is intentionally not defaulted:
+  # a wrong path must fail loudly, not silently build nothing.
+
+# ── 1. Static checks (the T-0X/T-1X suite) ──────────────────────────────────
+static-tests:
+  stage: static
+  tags: [distroless-build]
+  script:
+    - bash tests/run-all.sh
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - tests/
+
+# ── 2. Build the distroless image and push it to the registry ───────────────
+build-distroless:
+  stage: build
+  tags: [distroless-build]
+  needs: [static-tests]
+  before_script:
+    # Fail fast, before a 20-minute build: a host that answers /v2/ with HTML is
+    # not a Docker registry, and the only symptom would be a 404 on the manifest
+    # PUT at the very end (this cost several full cycles).
+    - |
+      set -euo pipefail
+      hdr=$(curl -sS -D - -o /dev/null --max-time 10 "$CI_REGISTRY/v2/" || true)
+      if ! printf '%s' "$hdr" | grep -qi 'docker-distribution-api-version'; then
+        echo "✗ $CI_REGISTRY is not a Docker registry — /v2/ gave no docker-distribution-api-version header" >&2
+        echo "  first lines:" >&2; printf '%s\n' "$hdr" | head -6 >&2
+        echo "  a push here would 404 on the manifest; fix the registry or point --image elsewhere" >&2
+        exit 1
+      fi
+      echo "✓ $CI_REGISTRY answers the Docker registry API"
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+  script:
+    - |
+      # CI_REGISTRY_IMAGE follows the instance external_url, while pushes must go
+      # to registry_external_url — the two can differ, and pushing to the wrong
+      # host answers 404 on the manifest. The path is composed explicitly from
+      # CI_REGISTRY below.
+      set -euo pipefail
+      tags="$CI_COMMIT_SHORT_SHA"
+      if [ -n "${RELEASE_VERSION:-}" ]; then tags="$tags ${RELEASE_VERSION}-community latest-community"; fi
+      # The edition follows the input: a vendor community bundle is the real
+      # community release path, while the compiled-tree fallback is a standard
+      # build used only to validate the mechanics (its builder-token answers
+      # 401, not 404). Declaring the wrong edition here makes the smoke check
+      # fail on a correct image, which is exactly the trap this line prevents.
+      if [ -n "${RELEASE_TAR:-}" ]; then
+        echo "▸ input: release bundle $RELEASE_TAR"
+        edition="${RELEASE_EDITION:-community}"
+        set -- --tar "$RELEASE_TAR" --source-sha "${RELEASE_SHA:?RELEASE_SHA must accompany RELEASE_TAR}"
+      elif [ -n "${ARTIFACT_TREE:-}" ] && [ -d "$ARTIFACT_TREE/.next" ] && [ -d "$ARTIFACT_TREE/node_modules" ]; then
+        echo "▸ input: compiled release tree $ARTIFACT_TREE (standard build, mechanics only)"
+        edition="${RELEASE_EDITION:-standard}"
+        set -- --src-dir "$ARTIFACT_TREE"
+      else
+        echo "✗ no artefact: set RELEASE_TAR/RELEASE_SHA, or set ARTIFACT_TREE to a compiled tree" >&2
+        echo "  (tree mode is a fallback that validates the mechanics; the release path is a vendor bundle)" >&2
+        exit 1
+      fi
+      bash scripts/ci-build-local.sh "$@" \
+        --image "$CI_REGISTRY/$CI_PROJECT_PATH" \
+        --tags "$tags" \
+        --edition "$edition" \
+        --version "${RELEASE_VERSION:-$CI_COMMIT_SHORT_SHA}" \
+        --smoke \
+        --push
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_TAG'

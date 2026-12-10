@@ -1,0 +1,104 @@
+# syntax=docker/dockerfile:1.7
+#
+# Distrolese conversion of a released Gearrium (codedocs) Community image.
+#
+# Input:  a vendor release image already loaded into Docker, e.g. from
+#         codedocs-community-<sha>.tar  ->  `docker load -i image.tar.gz`
+# Output: a minimal runtime on gcr.io/distroless/nodejs24-debian12 —
+#         no shell, no package manager, no source; UID 65532 by default.
+#
+# Build (run from this directory, after docker load of the release tarball):
+#   docker build -f Dockerfile.image \
+#     --build-arg SOURCE_IMAGE=codedocs-community:<sha> \
+#     -t gearrium-community:distroless .
+#
+# The distroless runtime has no /bin/sh, so the vendor entrypoint.sh (a shell
+# wrapper) is not used: database migrations run as a one-shot service (see
+# docker-compose.distroless.yml) and the container starts the app directly.
+
+# Pinned base: tag + index digest. A floating tag silently changes the runtime
+# (and its glibc) between builds; the digest is the reproducible reference.
+# Bump deliberately: verify the new digest, then re-run the test suite.
+ARG DISTROLESS_BASE=gcr.io/distroless/nodejs24-debian12:nonroot@sha256:14d42e2511532589a7c7e01a753667a74fcc96266e137e8125006b87b0c32d0a
+
+# Source release image. Declared before the first FROM so `--build-arg
+# SOURCE_IMAGE=...` actually reaches the FROM lines below: an undeclared ARG is
+# silently ignored and the fallback tag would be pulled from Docker Hub.
+ARG SOURCE_IMAGE=codedocs-community:latest
+
+# ── Library collector ────────────────────────────────────────────────────────
+# The release image is built on a slim Debian with the system libraries the
+# native modules link against (libvips for sharp and the transitive closure of
+# every *.node binary). Copy exactly the non-glibc closure into the distroless
+# root filesystem; the base already provides ld/libc/libm and friends.
+#
+# The base libc is copied in so the collector can compare versions: a libc
+# newer than the base loader makes the container die at startup, and that is a
+# silent build-time success. Debian merges /usr into /, so ldd reports
+# /lib/x86_64-linux-gnu/libc.so.6 — both prefixes must be excluded.
+FROM ${DISTROLESS_BASE} AS baseglibc
+
+FROM ${SOURCE_IMAGE:-codedocs-community:latest} AS collector
+USER 0
+COPY --from=baseglibc /lib/x86_64-linux-gnu/libc.so.6 /base-libc.so.6
+RUN set -eux; \
+    mkdir -p /out/usr/lib/x86_64-linux-gnu; \
+    { \
+      find /app -name '*.node' -type f -print0 2>/dev/null \
+        | xargs -0 -r ldd 2>/dev/null; \
+      for so in /usr/lib/x86_64-linux-gnu/libvips.so.42; do \
+        [ -e "$so" ] && ldd "$so" 2>/dev/null || true; \
+      done; \
+    } | awk '/=> \// {print $3}' | sort -u \
+      | grep -vE '^(/lib/|/usr/lib/)x86_64-linux-gnu/(ld-|libc|libm|libdl|libpthread|librt|libutil|libresolv|libstdc\+\+|libgcc_s)\.so' \
+      > /libs.txt; \
+    while read -r p; do cp -av "$p" /out/usr/lib/x86_64-linux-gnu/; done < /libs.txt; \
+    src_ver=$(grep -aoE 'release version [0-9]+\.[0-9]+' /lib/x86_64-linux-gnu/libc.so.6 | head -n1 | awk '{print $3}'); \
+    base_ver=$(grep -aoE 'release version [0-9]+\.[0-9]+' /base-libc.so.6 | head -n1 | awk '{print $3}'); \
+    echo "glibc: source ${src_ver:-?} / base ${base_ver:-?}"; \
+    [ -n "$src_ver" ] && [ -n "$base_ver" ] || { echo 'cannot read a glibc version' >&2; exit 1; }; \
+    [ "${src_ver%.*}" = "${base_ver%.*}" ] \
+      || { echo "glibc mismatch: the source is ${src_ver}, the distroless base is ${base_ver}; bump DISTROLESS_BASE to the matching Debian" >&2; exit 1; }; \
+    # Writable directories the app expects under /app (volumes mount on the
+    # first two; they must exist with nonroot ownership for copy-up).
+    mkdir -p /out/dirs/traces /out/dirs/public/uploads /out/dirs/.storage-quarantine; \
+    wc -l /libs.txt
+
+# Cleaned: everything the published image must not carry.
+# The vendor release image comes from a build machine and can ship source maps
+# (with `sourcesContent`), caches, VCS data and .env files. Tree mode has always
+# stripped them; image mode used to copy /app verbatim, which is how a
+# "no source inside" image could still carry the whole src/ tree. Clean once
+# here, copy /app from this stage, and let the build script re-check the layers.
+FROM ${SOURCE_IMAGE:-codedocs-community:latest} AS cleaned
+USER 0
+RUN set -eux; \
+    find /app -type f -name '*.map' -delete; \
+    rm -rf /app/.next/cache /app/node_modules/.cache /app/.turbo; \
+    rm -rf /app/.git /app/.gitmodules /app/.gitignore /app/.gitattributes; \
+    rm -rf /app/.svn /app/.hg; \
+    find /app -maxdepth 4 -type f \( -name '.env' -o -name '.env.*' \) -delete; \
+    test ! -e /app/.git; \
+    echo "cleaned: $(find /app -type f -name '*.map' | wc -l) source maps left"
+
+# ── Final: distroless ────────────────────────────────────────────────────────
+FROM ${DISTROLESS_BASE} AS final
+WORKDIR /app
+COPY --from=collector --chown=65532:65532 /out/usr /usr
+COPY --from=collector --chown=65532:65532 /out/dirs /app
+COPY --from=cleaned --chown=65532:65532 /app /app
+COPY --chown=65532:65532 docker/healthcheck.mjs /app/docker/healthcheck.mjs
+COPY --chown=65532:65532 docker/migrate.mjs /app/docker/migrate.mjs
+COPY --chown=65532:65532 docker/image-invariant.mjs /app/docker/image-invariant.mjs
+
+ENV NODE_ENV=production \
+    PORT=3000 \
+    HOSTNAME=0.0.0.0
+
+EXPOSE 3000
+USER 65532
+
+HEALTHCHECK --interval=15s --timeout=6s --start-period=90s --retries=5 \
+  CMD ["/nodejs/bin/node","/app/docker/healthcheck.mjs"]
+
+ENTRYPOINT ["/nodejs/bin/node","/app/node_modules/next/dist/bin/next","start"]

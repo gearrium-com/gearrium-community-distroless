@@ -1,0 +1,21 @@
+# Gearrium Community — Terms of Use
+
+Copyright © Gearrium. All rights reserved except as stated here.
+
+This repository contains **packaging material only**: Dockerfiles, compose
+files, build and export scripts, tests and documentation. That material is made
+available under the **Gearrium Terms of Use**, published at
+
+  https://doc.gearrium.com/terms-of-use
+
+The **application** inside any image built from a vendor release artefact is a
+separate work: it is licensed by its vendor under the vendor's own terms, and
+nothing in this repository grants, extends or replaces those terms. Building,
+running or redistributing an image does not grant a right to resell hosted
+access to the application.
+
+No trademark rights are granted. "Gearrium" and the Gearrium logo remain the
+property of their owner.
+
+If any part of this notice conflicts with the Terms of Use at the address
+above, the Terms of Use prevail.
