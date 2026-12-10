@@ -1,0 +1,75 @@
+# syntax=docker/dockerfile:1.7
+#
+# Distrolese packaging straight from a COMPILED RELEASE TREE (no vendor Docker
+# image needed): the `.next` build output, production node_modules, workers and
+# static assets, exactly what a self-hosted vendor ships as a deploy artifact.
+# No application source is involved — the tree is already compiled.
+#
+# Build (from this directory; TREE_DIR holds the compiled app, TOOLS_DIR is
+# this repo's docker/ directory):
+#   docker buildx build -f Dockerfile.tree \
+#     --build-context app=<TREE_DIR> \
+#     --build-context tools=docker \
+#     -t gearrium-community:distroless .
+#
+# The collector stage reproduces the vendor runtime stage's library set:
+# node:24 slim + libvips. Anything else the app needs is already in the tree.
+
+# Both bases are pinned by tag + index digest: node:24.9.0-slim is what the
+# vendor tree is built against, and a floating tag would change it silently.
+ARG BUILD_BASE=node:24.9.0-slim@sha256:3e69116c924bfcba6c6979aff60d966c37aef56d488ce091c69d442ebec9f103
+ARG DISTROLESS_BASE=gcr.io/distroless/nodejs24-debian12:nonroot@sha256:14d42e2511532589a7c7e01a753667a74fcc96266e137e8125006b87b0c32d0a
+
+# ── Library collector (same Debian base as the vendor runtime image) ─────────
+FROM ${DISTROLESS_BASE} AS baseglibc
+
+FROM ${BUILD_BASE} AS collector
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libvips42 \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=baseglibc /lib/x86_64-linux-gnu/libc.so.6 /base-libc.so.6
+WORKDIR /app
+COPY --from=app / /app
+RUN set -eux; \
+    mkdir -p /out/usr/lib/x86_64-linux-gnu; \
+    { \
+      find /app -name '*.node' -type f -print0 2>/dev/null \
+        | xargs -0 -r ldd 2>/dev/null; \
+      ldd /usr/lib/x86_64-linux-gnu/libvips.so.42 2>/dev/null || true; \
+    } | awk '/=> \// {print $3}' | sort -u \
+      | grep -vE '^(/lib/|/usr/lib/)x86_64-linux-gnu/(ld-|libc|libm|libdl|libpthread|librt|libutil|libresolv|libstdc\+\+|libgcc_s)\.so' \
+      > /libs.txt; \
+    while read -r p; do cp -av "$p" /out/usr/lib/x86_64-linux-gnu/; done < /libs.txt; \
+    src_ver=$(grep -aoE 'release version [0-9]+\.[0-9]+' /lib/x86_64-linux-gnu/libc.so.6 | head -n1 | awk '{print $3}'); \
+    base_ver=$(grep -aoE 'release version [0-9]+\.[0-9]+' /base-libc.so.6 | head -n1 | awk '{print $3}'); \
+    echo "glibc: build base ${src_ver:-?} / distroless base ${base_ver:-?}"; \
+    [ -n "$src_ver" ] && [ -n "$base_ver" ] || { echo 'cannot read a glibc version' >&2; exit 1; }; \
+    [ "${src_ver%.*}" = "${base_ver%.*}" ] \
+      || { echo "glibc mismatch: the build base is ${src_ver}, the distroless base is ${base_ver}; keep BUILD_BASE on the same Debian release" >&2; exit 1; }; \
+    mkdir -p /out/dirs/traces /out/dirs/public/uploads /out/dirs/.storage-quarantine; \
+    # Clean compiled junk that must not ship: stray source maps and caches.
+    find /app -type f -name '*.map' -delete; \
+    rm -rf /app/.next/cache /app/node_modules/.cache; \
+    wc -l /libs.txt
+
+# ── Final: distroless ────────────────────────────────────────────────────────
+FROM ${DISTROLESS_BASE} AS final
+WORKDIR /app
+COPY --from=collector --chown=65532:65532 /out/usr /usr
+COPY --from=collector --chown=65532:65532 /out/dirs /app
+COPY --from=collector --chown=65532:65532 /app /app
+COPY --chown=65532:65532 docker/healthcheck.mjs /app/docker/healthcheck.mjs
+COPY --chown=65532:65532 docker/migrate.mjs /app/docker/migrate.mjs
+COPY --chown=65532:65532 docker/image-invariant.mjs /app/docker/image-invariant.mjs
+
+ENV NODE_ENV=production \
+    PORT=3000 \
+    HOSTNAME=0.0.0.0
+
+EXPOSE 3000
+USER 65532
+
+HEALTHCHECK --interval=15s --timeout=6s --start-period=90s --retries=5 \
+  CMD ["/nodejs/bin/node","/app/docker/healthcheck.mjs"]
+
+ENTRYPOINT ["/nodejs/bin/node","/app/node_modules/next/dist/bin/next","start"]

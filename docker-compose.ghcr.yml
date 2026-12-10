@@ -1,0 +1,138 @@
+# Pull-mode Gearrium Community stand: runs an image built and published by
+# the GitHub workflow (.github/workflows/build-distroless.yml) instead of
+# building locally. Same topology and the same hardening model as
+# docker-compose.distroless.yml — only the image source differs.
+#
+#   cp .env.example .env      # then fill the four required secrets
+#   docker compose -f docker-compose.ghcr.yml pull
+#   docker compose -f docker-compose.ghcr.yml up -d
+#
+# Images live in the GitHub organisation registry:
+#   ghcr.io/gearrium-com/<image>:<latest-community | <version>-community | <sha>>
+# The image name follows the publishing repository (GEARRIUM_IMAGE_NAME) and
+# the community line never takes the bare `latest` tag (that belongs to the
+# standard line), so the default tag here is `latest-community`.
+#
+# If the packages are private, authenticate first with a token that has
+# `read:packages`:
+#   echo "$GHCR_TOKEN" | docker login ghcr.io -u <github-user> --password-stdin
+name: gearrium-community-ghcr
+
+# json-file logs grow without a limit unless capped (see the local stand).
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-image: &image "ghcr.io/gearrium-com/${GEARRIUM_IMAGE_NAME:-gearrium-community-distroless}:${GEARRIUM_VERSION:-latest-community}"
+
+services:
+  db:
+    # pgvector build of Postgres: the schema needs the `vector` extension.
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      POSTGRES_USER: codedocs
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: codedocs
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U codedocs -d codedocs"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  valkey:
+    image: valkey/valkey:8
+    restart: unless-stopped
+    logging: *default-logging
+    command: ["valkey-server", "--appendonly", "yes"]
+    volumes:
+      - valkey:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    image: *image
+    restart: "no"
+    logging: *default-logging
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://codedocs:${POSTGRES_PASSWORD}@db:5432/codedocs
+      VALKEY_URL: redis://valkey:6379
+      AUTH_SECRET: ${AUTH_SECRET:?set AUTH_SECRET in .env}
+      CONNECTOR_ENCRYPTION_KEY: ${CONNECTOR_ENCRYPTION_KEY:?set CONNECTOR_ENCRYPTION_KEY in .env}
+    entrypoint: ["/nodejs/bin/node", "/app/docker/migrate.mjs"]
+
+  app:
+    image: *image
+    restart: unless-stopped
+    logging: *default-logging
+    stop_grace_period: 45s   # 10s default ends in SIGKILL mid-job; see the local stand
+    init: true            # distroless has no tini: let Docker run PID 1 reaping
+    depends_on:
+      db: { condition: service_healthy }
+      valkey: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    ports:
+      - "${APP_BIND:-127.0.0.1}:${APP_PORT:-3000}:3000"
+    environment:
+      DATABASE_URL: postgres://codedocs:${POSTGRES_PASSWORD}@db:5432/codedocs
+      VALKEY_URL: redis://valkey:6379
+      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://localhost:3000}
+      AUTH_SECRET: ${AUTH_SECRET:?set AUTH_SECRET in .env}
+      CONNECTOR_ENCRYPTION_KEY: ${CONNECTOR_ENCRYPTION_KEY:?set CONNECTOR_ENCRYPTION_KEY in .env}
+      ADMIN_INITIAL_PASSWORD: ${ADMIN_INITIAL_PASSWORD:-}
+      AI_PROVIDER: ${AI_PROVIDER:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+    volumes:
+      - uploads:/app/public/uploads
+      - traces:/app/traces
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/nodejs/bin/node", "/app/docker/healthcheck.mjs"]
+      interval: 15s
+      timeout: 6s
+      start_period: 90s
+      retries: 5
+
+  # Optional automatic HTTPS, exactly as in the local build compose.
+  caddy:
+    profiles: ["tls"]
+    image: caddy:2
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      - app
+    command: ["caddy", "reverse-proxy", "--from", "${DOMAIN:-localhost}", "--to", "app:3000"]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  db:
+  valkey:
+  uploads:
+  traces:
+  caddy_data:
+  caddy_config:

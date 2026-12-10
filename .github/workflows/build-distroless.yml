@@ -1,0 +1,267 @@
+name: build-distroless
+
+# Builds the distroless Gearrium image from a vendor release artefact and
+# publishes it to GHCR. This repository holds packaging only: nothing is
+# compiled here. Two input shapes are supported by the same script the
+# installer uses:
+#   image mode — a vendor release bundle containing image.tar.gz
+#   tree  mode — a compiled release tree (.next + node_modules)
+#
+# The build logic lives in scripts/ci-build-local.sh (single source of truth,
+# also runnable on a build host without GitHub); this workflow only supplies
+# the artefact, the credentials and the guard rails.
+
+on:
+  # Pushing the packaging repo is the normal way a build starts: the vendor
+  # artefact is taken from the repository variables below, so no manual input
+  # is needed. A push only builds when the variables are set — the `if:` on the
+  # job keeps a bare push (fork, docs edit) from failing the run.
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      artifact_url:
+        description: "Release bundle URL (codedocs-<edition>-<sha>.tar); empty = repository variable"
+        required: false
+        type: string
+      artifact_sha256:
+        description: "sha256 of the artefact; empty = repository variable"
+        required: false
+        type: string
+      version:
+        description: "Release version, e.g. 1.4.2; empty = repository variable"
+        required: false
+        type: string
+      edition:
+        description: "Release line; only community is built here"
+        required: false
+        default: community
+        type: choice
+        options:
+          - community
+  release:
+    types: [published]
+
+# Least privilege: read the repository, write packages (GHCR). The workflow
+# authenticates to the registry with the job-scoped GITHUB_TOKEN — no PAT is
+# stored anywhere, and no credential may be added to this file.
+permissions:
+  contents: read
+  packages: write
+
+# One build at a time: two concurrent pushes would race on the moving
+# `latest-community` tag. Queued, never cancelled, so a release is not silently
+# dropped.
+concurrency:
+  group: build-distroless-community
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  ARTIFACT_DIR: ${{ github.workspace }}/.artifact
+
+jobs:
+  build:
+    name: build & push (community)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # A push is only worth building when an artefact is configured; otherwise
+    # the run would fail on every commit. Dispatch always runs (an explicit
+    # request to build). A release runs, but the Release bundle gate below
+    # skips the build with a notice when the release carries no bundle yet —
+    # packaging releases are routinely cut before the vendor attaches the
+    # Community bundle, and that must not read as a broken pipeline.
+    if: ${{ github.event_name != 'push' || vars.GEARRIUM_ARTIFACT_URL != '' }}
+    steps:
+      - name: Checkout (packaging repo, no sources)
+        uses: actions/checkout@v4
+
+      # Release-trigger gate: a published release with no *.tar/*.tar.gz
+      # asset has nothing to convert, so every following step is skipped and
+      # the run ends green with a notice pointing at the next action. A
+      # release that DOES have a bundle but no .sha256 sidecar still fails
+      # loudly — a bundle without a checksum is a real error, not a waiting
+      # state. (Non-release events leave the output empty, which passes.)
+      - name: Release bundle gate
+        id: gate
+        if: ${{ github.event_name == 'release' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          n=$(gh release view "$RELEASE_TAG" --json assets \
+            -q '[.assets[].name | select(test("\\.(tar|tar\\.gz)$"))] | length')
+          if [ "${n:-0}" -eq 0 ]; then
+            echo "::notice::release $RELEASE_TAG carries no bundle asset yet - nothing to build. Once the vendor Community bundle exists: publish a new release with the bundle (*.tar/*.tar.gz) plus its .sha256 sidecar attached (the release trigger builds it), or set the GEARRIUM_ARTIFACT_URL/GEARRIUM_ARTIFACT_SHA256/GEARRIUM_VERSION repository variables (or pass the matching inputs) and run workflow_dispatch."
+            echo 'has_bundle=false' >> "$GITHUB_OUTPUT"
+          else
+            echo "release $RELEASE_TAG has $n bundle asset(s)"
+            echo 'has_bundle=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Docker Buildx
+        if: ${{ steps.gate.outputs.has_bundle != 'false' }}
+        uses: docker/setup-buildx-action@v3
+
+      - name: Resolve artefact, version and image tags
+        id: meta
+        if: ${{ steps.gate.outputs.has_bundle != 'false' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_URL: ${{ github.event.inputs.artifact_url }}
+          INPUT_SHA: ${{ github.event.inputs.artifact_sha256 }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_EDITION: ${{ github.event.inputs.edition }}
+          VARS_URL: ${{ vars.GEARRIUM_ARTIFACT_URL }}
+          VARS_SHA: ${{ vars.GEARRIUM_ARTIFACT_SHA256 }}
+          VARS_VERSION: ${{ vars.GEARRIUM_VERSION }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACT_DIR"
+
+          edition="${INPUT_EDITION:-community}"
+
+          # This workflow lives in a public repository with packages: write. It
+          # must never be able to publish the paid standard line; that line is
+          # built by the internal pipeline (.gitlab-ci.yml). Fail loudly rather
+          # than silently downgrading an input.
+          if [ "$edition" != "community" ]; then
+            echo "::error::standard line is published from the internal pipeline; this workflow builds community only (got edition='$edition')"
+            exit 1
+          fi
+          # Repository variables are the "just push the repo" path: set
+          # GEARRIUM_ARTIFACT_URL / GEARRIUM_ARTIFACT_SHA256 / GEARRIUM_VERSION
+          # once in Settings → Variables and every push to main rebuilds.
+          version="${INPUT_VERSION:-${VARS_VERSION:-}}"
+          url="${INPUT_URL:-${VARS_URL:-}}"
+          sha="${INPUT_SHA:-${VARS_SHA:-}}"
+
+          if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
+            version="${version:-${RELEASE_TAG#v}}"
+            # The release must carry the bundle plus its .sha256 sidecar; the
+            # checksum is read from the asset, never from the tag name.
+            gh release download "$RELEASE_TAG" --dir "$ARTIFACT_DIR/release" --clobber \
+              --pattern '*.tar' --pattern '*.tar.gz' --pattern '*.sha256'
+            bundle=$(find "$ARTIFACT_DIR/release" -maxdepth 1 -type f \
+              \( -name '*.tar' -o -name '*.tar.gz' \) | head -n1)
+            [ -n "$bundle" ] || { echo "::error::release $RELEASE_TAG has no .tar/.tar.gz asset"; exit 1; }
+            sidecar=$(find "$ARTIFACT_DIR/release" -maxdepth 1 -type f -name '*.sha256' | head -n1)
+            [ -n "$sidecar" ] && [ -f "$sidecar" ] \
+              || { echo "::error::release $RELEASE_TAG has no .sha256 asset"; exit 1; }
+            sha=$(awk 'NR==1{print $1}' "$sidecar")
+            url="file://$bundle"
+            case "$(basename "$bundle")" in
+              *standard*)
+                echo "::error::standard line is published from the internal pipeline; a standard bundle cannot be built here"
+                exit 1 ;;
+            esac
+          fi
+
+          case "$edition" in
+            community) ;;
+            *) echo "::error::edition must be community (got '$edition')"; exit 1 ;;
+          esac
+          [ -n "$version" ] || { echo "::error::version is required"; exit 1; }
+          [ -n "$sha" ] || { echo "::error::artifact_sha256 is required"; exit 1; }
+          [ -n "$url" ] || { echo "::error::artifact_url is required"; exit 1; }
+          printf '%s' "$sha" | grep -Eqx '[0-9a-f]{64}' \
+            || { echo "::error::artifact_sha256 is not a sha256 hex digest"; exit 1; }
+
+          image="${REGISTRY}/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          short="${GITHUB_SHA:0:12}"
+          # Community never takes the bare `latest` tag: that belongs to the
+          # standard release line in the same registry org.
+          tags="${short} ${version}-community latest-community"
+
+          {
+            echo "image=$image"
+            echo "edition=$edition"
+            echo "version=$version"
+            echo "sha256=$sha"
+            echo "artifact_url=$url"
+            echo "tags=$tags"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download artefact and verify sha256
+        if: ${{ steps.gate.outputs.has_bundle != 'false' }}
+        shell: bash
+        env:
+          ARTIFACT_URL: ${{ steps.meta.outputs.artifact_url }}
+          ARTIFACT_SHA: ${{ steps.meta.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACT_DIR/in"
+          case "$ARTIFACT_URL" in
+            file://*) cp "${ARTIFACT_URL#file://}" "$ARTIFACT_DIR/in/release.tar" ;;
+            *) curl -fL --retry 5 --retry-delay 5 -C - \
+                 -o "$ARTIFACT_DIR/in/release.tar" "$ARTIFACT_URL" ;;
+          esac
+          echo "$ARTIFACT_SHA  $ARTIFACT_DIR/in/release.tar" | sha256sum -c -
+          echo "artefact verified: $ARTIFACT_SHA"
+
+      # Owner rule: artefacts are cleaned before they are built. The sanitiser
+      # fails the run on leftover sources, VCS data or secret-shaped strings.
+      - name: Sanitise artefact (reject sources, VCS data, secrets)
+        if: ${{ steps.gate.outputs.has_bundle != 'false' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACT_DIR/unpacked"
+          tar -xf "$ARTIFACT_DIR/in/release.tar" -C "$ARTIFACT_DIR/unpacked"
+          bash scripts/sanitize-artifact.sh "$ARTIFACT_DIR/unpacked"
+
+      - name: Log in to GHCR (job-scoped token)
+        if: ${{ github.event_name != 'pull_request' && steps.gate.outputs.has_bundle != 'false' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build, smoke, push (shared script)
+        if: ${{ steps.gate.outputs.has_bundle != 'false' }}
+        shell: bash
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          EDITION: ${{ steps.meta.outputs.edition }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          SOURCE_SHA: ${{ steps.meta.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          # --tar so the same code path as the installer runs (extract → load →
+          # Dockerfile.image). Tags and smoke come from the script.
+          # --push is explicit on purpose: the script never pushes implicitly, so
+          # a local dry run cannot publish by accident. This job is the release
+          # path — without the flag the image would stay on the runner.
+          bash scripts/ci-build-local.sh \
+            --tar "$ARTIFACT_DIR/in/release.tar" \
+            --image "$IMAGE" \
+            --tags "$TAGS" \
+            --edition "$EDITION" \
+            --version "$VERSION" \
+            --source-sha "$SOURCE_SHA" \
+            --smoke \
+            --push
+
+      - name: Summary
+        if: ${{ always() && steps.gate.outputs.has_bundle != 'false' }}
+        shell: bash
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          EDITION: ${{ steps.meta.outputs.edition }}
+        run: |
+          {
+            echo "### distroless build ($EDITION)"
+            echo ""
+            echo "image: \`$IMAGE\`"
+            echo ""
+            echo "| tag |"
+            echo "| --- |"
+            for t in $TAGS; do echo "| \`$t\` |"; done
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,25 @@
+# Build context hygiene. The build context is `.`, so without this file the
+# daemon receives .git (with any token in .git/config) and a local .env: they
+# never reach the image because every COPY is address-specific, but they leave
+# the directory and bloat the context.
+.git
+.gitignore
+.gitlab-ci.yml
+.github
+.env
+.env.*
+!.env.example
+*.tar
+*.tar.gz
+*.sha256
+tests/
+docs/
+PUBLISHING.md
+*.md
+!README.md
+LICENSE
+public/
+# Application sources never belong here; keep the rule so a stray tree in the
+# working directory cannot reach the daemon.
+src
+src/*
